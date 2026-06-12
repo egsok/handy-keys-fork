@@ -1,11 +1,15 @@
 //! Windows low-level keyboard hook implementation
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, SetWindowsHookExW,
     TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT,
@@ -18,9 +22,37 @@ use crate::error::Result;
 use crate::platform::state::BlockingHotkeys;
 use crate::types::{Hotkey, Key, KeyEvent, Modifiers};
 
-use super::keycode::{vk_to_key, vk_to_modifier};
+use super::keycode::{vk_to_key, vk_to_modifier, MODIFIER_VKS};
 
 const HOOK_LOOP_TIMEOUT_MS: u32 = 10;
+
+/// How many times the keyboard hook corrected a drift between the
+/// incrementally tracked modifier state and the live OS keyboard state.
+/// Each count means some earlier modifier transition never reached the hook
+/// (secure desktop, dropped hook call, injected-input race) — exactly the
+/// class of bug that made hotkeys go deaf or fire on a bare key.
+static MODIFIER_RESYNCS: AtomicU64 = AtomicU64::new(0);
+
+/// Diagnostic accessor for [`MODIFIER_RESYNCS`].
+pub fn modifier_resync_count() -> u64 {
+    MODIFIER_RESYNCS.load(Ordering::Relaxed)
+}
+
+/// Read the live physical modifier state from the OS.
+///
+/// `GetAsyncKeyState` reflects the real keyboard state (hardware and
+/// injected input alike), so deriving modifiers from it on every event means
+/// a missed transition can never persist — the very next key event resyncs.
+fn read_live_modifiers() -> Modifiers {
+    let mut modifiers = Modifiers::empty();
+    for &(vk, flag) in MODIFIER_VKS.iter() {
+        // High bit set = key is currently down.
+        if (unsafe { GetAsyncKeyState(vk as i32) } as u16) & 0x8000 != 0 {
+            modifiers |= flag;
+        }
+    }
+    modifiers
+}
 
 /// Thread-local state for the keyboard hook callback.
 ///
@@ -73,6 +105,14 @@ pub(crate) fn spawn(blocking_hotkeys: Option<BlockingHotkeys>) -> Result<Windows
     let thread_blocking = blocking_hotkeys.clone();
 
     let handle = thread::spawn(move || {
+        // Low-level hooks have a hard OS deadline (LowLevelHooksTimeout): if
+        // this thread is starved and the callback misses it, Windows skips
+        // the hook and the keystroke leaks to the focused app unseen. Raise
+        // priority to make starvation as unlikely as possible.
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        }
+
         // Initialize thread-local hook context
         HOOK_CONTEXT.with(|ctx| {
             *ctx.borrow_mut() = Some(HookContext {
@@ -171,25 +211,54 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
 
             let is_key_down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
 
-            // Check if this is a modifier key
-            if let Some(modifier) = vk_to_modifier(vk_code) {
-                let prev_modifiers = ctx.current_modifiers;
+            let current_modifier = vk_to_modifier(vk_code);
 
-                // Update modifier state
+            // Derive modifiers from the live OS state instead of tracking
+            // transitions incrementally. Incremental tracking drifts when a
+            // transition is missed (secure desktop, skipped hook call,
+            // injected-input races): a phantom stuck modifier then makes the
+            // hotkey fire on a bare key, or makes the real combo stop
+            // matching entirely until a lucky keypress resyncs it.
+            let mut modifiers = read_live_modifiers();
+            // The async state may not yet include THIS event's transition
+            // (the hook runs before the input is committed) — overlay it.
+            if let Some(modifier) = current_modifier {
                 if is_key_down {
-                    ctx.current_modifiers |= modifier;
+                    modifiers.insert(modifier);
                 } else {
-                    ctx.current_modifiers &= !modifier;
+                    modifiers.remove(modifier);
                 }
+            }
 
+            // Diagnostics: count silent drift corrections. `expected` is what
+            // the old incremental tracking would have produced.
+            let expected = {
+                let mut e = ctx.current_modifiers;
+                if let Some(modifier) = current_modifier {
+                    if is_key_down {
+                        e.insert(modifier);
+                    } else {
+                        e.remove(modifier);
+                    }
+                }
+                e
+            };
+            if expected != modifiers {
+                MODIFIER_RESYNCS.fetch_add(1, Ordering::Relaxed);
+            }
+
+            let prev_modifiers = ctx.current_modifiers;
+            ctx.current_modifiers = modifiers;
+
+            // Check if this is a modifier key
+            if let Some(modifier) = current_modifier {
                 // Only emit event if modifiers actually changed
-                if ctx.current_modifiers != prev_modifiers {
+                if modifiers != prev_modifiers {
                     // Check if modifier-only combo should be blocked
-                    should_block =
-                        should_block_hotkey(&ctx.blocking_hotkeys, ctx.current_modifiers, None);
+                    should_block = should_block_hotkey(&ctx.blocking_hotkeys, modifiers, None);
 
                     let _ = ctx.event_sender.send(KeyEvent {
-                        modifiers: ctx.current_modifiers,
+                        modifiers,
                         key: None,
                         is_key_down,
                         changed_modifier: Some(modifier),
@@ -197,11 +266,10 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                 }
             } else if let Some(key) = vk_to_key(vk_code, is_extended) {
                 // Regular key event
-                should_block =
-                    should_block_hotkey(&ctx.blocking_hotkeys, ctx.current_modifiers, Some(key));
+                should_block = should_block_hotkey(&ctx.blocking_hotkeys, modifiers, Some(key));
 
                 let _ = ctx.event_sender.send(KeyEvent {
-                    modifiers: ctx.current_modifiers,
+                    modifiers,
                     key: Some(key),
                     is_key_down,
                     changed_modifier: None,

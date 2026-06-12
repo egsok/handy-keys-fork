@@ -106,3 +106,13 @@ pub use types::{Hotkey, HotkeyEvent, HotkeyId, HotkeyState, Key, KeyEvent, Modif
 
 #[cfg(target_os = "macos")]
 pub use platform::macos::{check_accessibility, open_accessibility_settings};
+
+/// Diagnostic: number of times the Windows keyboard hook corrected a drift
+/// between the tracked modifier state and the live OS keyboard state.
+/// Always 0 on other platforms.
+#[cfg(target_os = "windows")]
+pub use platform::windows::modifier_resync_count;
+#[cfg(not(target_os = "windows"))]
+pub fn modifier_resync_count() -> u64 {
+    0
+}

@@ -218,7 +218,7 @@ pub fn vk_to_key(vk_code: u16, is_extended: bool) -> Option<Key> {
         vk::OEM_5 => Some(Key::Backslash),
         vk::OEM_6 => Some(Key::RightBracket),
         vk::OEM_7 => Some(Key::Quote),
-        vk::OEM_8 => Some(Key::Grave),    // backtick on UK layout
+        vk::OEM_8 => Some(Key::Grave),     // backtick on UK layout
         vk::OEM_102 => Some(Key::Section), // ISO extra key
 
         // Lock keys
@@ -229,6 +229,19 @@ pub fn vk_to_key(vk_code: u16, is_extended: bool) -> Option<Key> {
         _ => None,
     }
 }
+
+/// Side-specific modifier keys with their virtual-key codes, for polling the
+/// live keyboard state via `GetAsyncKeyState`.
+pub const MODIFIER_VKS: [(u16, Modifiers); 8] = [
+    (vk::LSHIFT, Modifiers::SHIFT_LEFT),
+    (vk::RSHIFT, Modifiers::SHIFT_RIGHT),
+    (vk::LCONTROL, Modifiers::CTRL_LEFT),
+    (vk::RCONTROL, Modifiers::CTRL_RIGHT),
+    (vk::LMENU, Modifiers::OPT_LEFT),
+    (vk::RMENU, Modifiers::OPT_RIGHT),
+    (vk::LWIN, Modifiers::CMD_LEFT),
+    (vk::RWIN, Modifiers::CMD_RIGHT),
+];
 
 /// Convert Windows virtual key code to side-specific Modifier
 pub fn vk_to_modifier(vk_code: u16) -> Option<Modifiers> {
