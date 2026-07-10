@@ -1,6 +1,6 @@
 //! Windows low-level keyboard hook implementation
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -9,6 +9,9 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::RemoteDesktop::{
     WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
@@ -50,6 +53,20 @@ const MENU_MASK_VK: u16 = 0xE8;
 /// recognizes its own injections and passes them through untouched
 /// ("HKMM" in ASCII).
 const MENU_MASK_EXTRA_INFO: usize = 0x484B_4D4D;
+
+/// How many times `reconcile_modifiers` found the tracked modifier state wrong
+/// against the live keyboard and corrected it — either clearing a stale
+/// modifier whose key-up never reached the hook (secure desktop, dropped hook
+/// call, injected-input race) or adopting a physically-held modifier whose
+/// key-down was missed. Exactly the class of drift that made hotkeys go deaf
+/// or fire on a bare key. Consumers read it via [`modifier_resync_count`] to
+/// log corrections outside the hook (no I/O is allowed inside the callback).
+static MODIFIER_RESYNCS: AtomicU64 = AtomicU64::new(0);
+
+/// Diagnostic accessor for [`MODIFIER_RESYNCS`].
+pub fn modifier_resync_count() -> u64 {
+    MODIFIER_RESYNCS.load(Ordering::Relaxed)
+}
 
 // WTS session notification plumbing not exposed by the `windows` crate bindings.
 const NOTIFY_FOR_THIS_SESSION: u32 = 0;
@@ -233,15 +250,21 @@ fn reconcile_modifiers(ctx: &mut HookContext) {
     if ctx.altgr_phantom_ctrl && !physical.contains(Modifiers::CTRL_LEFT) {
         ctx.altgr_phantom_ctrl = false;
     }
-    for event in release_events(
-        ctx.current_modifiers,
-        stale_modifiers(ctx.current_modifiers, physical),
-    ) {
+    let stale = stale_modifiers(ctx.current_modifiers, physical);
+    for event in release_events(ctx.current_modifiers, stale) {
         ctx.current_modifiers = event.modifiers;
         let _ = ctx.event_sender.send(event);
     }
-    ctx.current_modifiers |=
-        adoptable_modifiers(ctx.current_modifiers, physical, ctx.altgr_phantom_ctrl);
+    let adopt = adoptable_modifiers(ctx.current_modifiers, physical, ctx.altgr_phantom_ctrl);
+    ctx.current_modifiers |= adopt;
+
+    // Count each reconciliation that actually corrected drift — a stale
+    // modifier cleared or a missed press adopted. Read outside the hook via
+    // `modifier_resync_count`; no I/O is allowed inside the callback.
+    if !stale.is_empty() || !adopt.is_empty() {
+        MODIFIER_RESYNCS.fetch_add(1, Ordering::Relaxed);
+    }
+
     // A Win/Alt-up swallowed by a secure desktop transition ends the hold
     // without the modifier branch observing it; clear the mask flag here so
     // the next hold gets its own mask.
@@ -398,6 +421,14 @@ pub(crate) fn spawn(blocking_hotkeys: Option<BlockingHotkeys>) -> Result<Windows
     let thread_blocking = blocking_hotkeys.clone();
 
     let handle = thread::spawn(move || {
+        // Low-level hooks have a hard OS deadline (LowLevelHooksTimeout): if
+        // this thread is starved and a callback misses it, Windows skips the
+        // hook and the keystroke leaks to the focused app unseen. Raise
+        // priority to make starvation as unlikely as possible.
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        }
+
         // Initialize thread-local hook context
         HOOK_CONTEXT.with(|ctx| {
             *ctx.borrow_mut() = Some(HookContext {
